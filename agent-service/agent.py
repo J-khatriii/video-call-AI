@@ -35,15 +35,42 @@ class JoinRequest(BaseModel):
     call_type: str = "default"
 
 
+VISUAL_RULES = (
+    "When the user asks a question that needs explaining (how, what, why, compare, steps), "
+    "first call show_visual with a short title and 3 to 6 short steps, then explain them out loud. "
+    "Do not call it for greetings or small talk."
+)
+
+
+def add_visuals(agent: Agent) -> None:
+    """Let the model draw an animated explainer on everyone's call screen."""
+
+    @agent.llm.register_function(
+        description="Show an animated explainer on the meeting screen. "
+        "title: a few words. steps: 3 to 6 points in order, each under 12 words."
+    )
+    async def show_visual(title: str, steps: list[str]) -> str:
+        log.info("show_visual: %s (%d steps)", title, len(steps))
+        await agent.send_custom_event(
+            {
+                "type": "visual",
+                "title": str(title)[:80],
+                "steps": [str(step)[:120] for step in steps[:6]],
+            }
+        )
+        return "The visual is on screen. Now explain it briefly."
+
+
 async def run_agent(req: JoinRequest) -> None:
     try:
         agent = Agent(
             edge=getstream.Edge(),
             # Same id as in your database, so transcripts map to this agent
             agent_user=User(id=req.agent_id, name=req.agent_name),
-            instructions=req.instructions,
+            instructions=f"{req.instructions}\n\n{VISUAL_RULES}",
             llm=gemini.Realtime(),
         )
+        add_visuals(agent)
         call = await agent.create_call(req.call_type, req.call_id)
         async with agent.join(call, participant_wait_timeout=0):
             async for _ in agent.llm.simple_response("Greet the user briefly"):

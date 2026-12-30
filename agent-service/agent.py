@@ -48,7 +48,7 @@ async def run_agent(req: JoinRequest) -> None:
             instructions=f"{req.instructions}\n\n{SCREEN_RULES}",
             llm=gemini.Realtime(),
         )
-        ask = add_screen_tools(agent)
+        ask = add_screen_tools(agent, req.instructions)
         call = await agent.create_call(req.call_type, req.call_id)
         async with agent.join(call, participant_wait_timeout=0):
             panels[req.call_id] = ask

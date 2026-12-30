@@ -1,10 +1,12 @@
+import { useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 
 import { CallControls, SpeakerLayout } from "@stream-io/video-react-sdk";
 
 import { AiPanel } from "./ai-panel";
-import { LiveCaptions } from "./live-captions";
+import { AgentPlaceholder } from "./agent-face";
+import { CaptionsBar, CaptionsButton } from "./live-captions";
 
 interface Props {
     onLeave: () => void;
@@ -12,6 +14,8 @@ interface Props {
 }
 
 export const CallActive = ({ onLeave, meetingName } : Props) => {
+    const [captions, setCaptions] = useState(false);
+
     return (
         <div className="flex flex-col justify-between p-4 h-full text-white">
             <div className="bg-[#101213] rounded-full p-4 flex items-center gap-4">
@@ -25,14 +29,17 @@ export const CallActive = ({ onLeave, meetingName } : Props) => {
             </div>
 
             <div className="relative flex flex-1 min-h-0 gap-4 py-2">
-                <div className="relative flex-1 min-w-0 flex flex-col justify-center">
-                    <SpeakerLayout />
-                    <LiveCaptions />
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+                    <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden [&_.str-video\_\_participant-view]:max-h-[calc(100vh-280px)]">
+                        <SpeakerLayout VideoPlaceholder={AgentPlaceholder} />
+                    </div>
+                    {captions && <CaptionsBar />}
                 </div>
                 <AiPanel />
             </div>
-            <div className="bg-[#101213] rounded-full px-4">
+            <div className="bg-[#101213] rounded-full px-4 flex items-center justify-center gap-2">
                 <CallControls onLeave={onLeave}/>
+                <CaptionsButton visible={captions} onToggle={() => setCaptions((value) => !value)} />
             </div>
         </div>
     );

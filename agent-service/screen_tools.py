@@ -18,8 +18,10 @@ log = logging.getLogger("meet-agent")
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 
 SCREEN_RULES = """
-You are a general assistant, like a capable colleague in the meeting. You can help with
-anything: questions, brainstorming, writing, emails, code, planning and analysis.
+Your instructions above define your role and what you help with. They always come first:
+if they tell you to decline a topic, decline it politely. The screen tools only change how
+an answer is presented, never what you are allowed to answer. If nothing above limits you,
+help with anything: questions, brainstorming, writing, emails, code, planning and analysis.
 
 Most of the time, just answer out loud. Do NOT use a screen tool for greetings, small talk,
 opinions, yes or no questions, quick facts, or anything you can answer in a few sentences.
@@ -45,7 +47,14 @@ class Step(BaseModel):
     narration: str
 
 
+class Written(BaseModel):
+    markdown: str
+    spoken: str
+
+
 class Explainer(BaseModel):
+    allowed: bool
+    refusal: str
     title: str
     steps: list[Step]
     takeaway: str
@@ -60,12 +69,26 @@ EXPLAINER_PROMPT = (
 )
 
 WRITER_PROMPT = (
-    "You write the content shown on a meeting screen. Return only the content itself in "
-    "Markdown, complete and ready to use, with no preamble. Put code in fenced blocks with "
-    "a language. For emails start with a 'Subject:' line. Do not use tables. Do not invent "
-    "names, dates or facts you were not given; use [placeholders]. If the request is a "
-    "question, answer it directly and concisely."
+    "You write what appears on a meeting screen and what the agent says about it. "
+    "markdown: only the content itself, complete and ready to use, with no preamble. Put "
+    "code in fenced blocks with a language. For emails start with a 'Subject:' line. Do not "
+    "use tables. Do not invent names, dates or facts you were not given; use [placeholders]. "
+    "If the request is a question, answer it directly and concisely. "
+    "spoken: what the agent says aloud, in plain sentences without Markdown. For a question, "
+    "the answer itself in at most 80 words. For code, emails or documents, one or two "
+    "sentences about what you wrote."
 )
+
+
+def scope(instructions: str) -> str:
+    """The agent's own instructions decide what may be answered, on screen as much as aloud."""
+    return (
+        "\n\nYou are acting as a meeting agent with the instructions below. They decide what you "
+        "may help with. If the request falls outside what they allow, politely decline in one "
+        "sentence instead of answering. Recapping this meeting and listing its action items "
+        f"is always allowed.\nAGENT INSTRUCTIONS:\n{instructions}"
+    )
+
 
 # Typed requests containing these become a visual explainer
 VISUAL_REQUEST = re.compile(
@@ -152,7 +175,7 @@ def recent_conversation(agent: Agent, limit: int = 40) -> str:
     return "\n".join(lines)[-12000:]
 
 
-def add_screen_tools(agent: Agent):
+def add_screen_tools(agent: Agent, instructions: str):
     """Register the screen tools. Returns a function that handles side panel requests."""
     state: dict = {
         "narration": None,
@@ -247,32 +270,43 @@ def add_screen_tools(agent: Agent):
         except Exception:
             log.exception("Narration failed")
 
-    async def make_explainer(topic: str, after_intro: bool, speak: bool = True) -> None:
+    async def make_explainer(topic: str, after_intro: bool, speak: bool = True) -> bool:
         stop_narration()
         context = recent_conversation(agent, 10)
         prompt = f"{topic}\n\nRecent conversation, for context only:\n{context}" if context else topic
         explainer = Explainer.model_validate_json(
-            await generate(prompt, EXPLAINER_PROMPT, Explainer, files=files())
+            await generate(prompt, EXPLAINER_PROMPT + scope(instructions), Explainer, files=files())
         )
+        if not explainer.allowed:
+            board = uuid.uuid4().hex[:8]
+            await send_document(board, topic, explainer.refusal)
+            if speak:
+                await say(f"Say this aloud, then stop: {explainer.refusal}")
+            return False
         board = uuid.uuid4().hex[:8]
         await send("explainer", id=board, title=explainer.title[:100], total=len(explainer.steps[:5]))
         state["narration"] = asyncio.create_task(narrate(board, explainer, after_intro, speak))
+        return True
 
-    async def make_document(request: str) -> str:
+    async def send_document(board: str, title: str, text: str) -> None:
+        # Stream limits a custom event to 5KB, so long content goes in pieces
+        parts = [text[i : i + 700] for i in range(0, len(text), 700)] or [""]
+        for number, part in enumerate(parts):
+            await send("document", id=board, title=title[:80], part=number, parts=len(parts), text=part)
+
+    async def make_document(request: str) -> Written:
         prompt = request
         context = recent_conversation(agent)
         if context:
             prompt += f"\n\nMeeting conversation so far (use only if relevant):\n{context}"
         if state["document"]:
             prompt += f"\n\nLast thing written (use only if asked to change it):\n{state['document']}"
-        text = await generate(prompt, WRITER_PROMPT, files=files())
-        state["document"] = text
-        board = uuid.uuid4().hex[:8]
-        # Stream limits a custom event to 5KB, so long content goes in pieces
-        parts = [text[i : i + 700] for i in range(0, len(text), 700)]
-        for number, part in enumerate(parts):
-            await send("document", id=board, title=request[:80], part=number, parts=len(parts), text=part)
-        return text
+        written = Written.model_validate_json(
+            await generate(prompt, WRITER_PROMPT + scope(instructions), Written, files=files())
+        )
+        state["document"] = written.markdown
+        await send_document(uuid.uuid4().hex[:8], request, written.markdown)
+        return written
 
     @agent.llm.register_function(
         description="Show an animated, narrated explainer on the meeting screen. Only when the "
@@ -282,10 +316,12 @@ def add_screen_tools(agent: Agent):
     async def explain_visually(topic: str) -> str:
         log.info("explain_visually: %s", topic)
         try:
-            await make_explainer(topic, after_intro=True)
+            started = await make_explainer(topic, after_intro=True)
         except Exception:
             log.exception("Could not create the explainer")
             return "The visual failed. Answer out loud instead, briefly."
+        if not started:
+            return "That is outside your role. Say nothing more."
         return "Say only 'Let me show you.' The program will then tell you what to say."
 
     @agent.llm.register_function(
@@ -312,22 +348,32 @@ def add_screen_tools(agent: Agent):
             return "Nothing is attached. Ask them to attach it with the paperclip in the AI panel."
         try:
             return await generate(
-                question, "Answer from the attached files, in a few sentences.", files=files()
+                question,
+                "Answer from the attached files, in a few sentences." + scope(instructions),
+                files=files(),
             )
         except Exception:
             log.exception("Could not read the attachments")
             return "Reading the file failed. Tell the user briefly."
 
-    async def answer_typed(text: str, speak: bool) -> None:
+    async def answer_typed(text: str, speak: bool) -> dict:
         if VISUAL_REQUEST.search(text):
             await make_explainer(text, after_intro=False, speak=speak)
-            return
+            return {}
         written = await make_document(text)
-        if speak:
-            await say(
-                "In one or two sentences, tell the meeting the gist of what is now on screen. "
-                f"They asked: {text[:200]}\nIt says: {written[:1200]}"
-            )
+        if not speak:
+            return {}
+        line = f"Say this aloud to the meeting, then stop: {written.spoken[:900]}"
+        for _ in range(2):
+            await say(line)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 6
+            while loop.time() < deadline:
+                if queued_seconds(agent) > 0.1:
+                    return {}
+                await asyncio.sleep(0.1)
+            log.warning("No speech came back for a typed question")
+        return {"note": "The answer is here, but the voice did not respond."}
 
     async def ask(kind: str, text: str = "", speak: bool = True, file: dict | None = None) -> dict:
         """A request from the side panel."""
@@ -336,9 +382,12 @@ def add_screen_tools(agent: Agent):
             await stop()
         elif kind == "attach" and file:
             name = str(file["name"])[:80]
-            if name not in state["files"] and len(state["files"]) >= MAX_FILES:
-                raise ValueError("Remove a file first: up to 3 can be attached")
-            state["files"][name] = file_part(name, str(file["type"]), file["data"])
+            part = file_part(name, str(file["type"]), file["data"])
+            state["files"].pop(name, None)
+            state["files"][name] = part
+            # Keep only the newest few for follow-up questions
+            while len(state["files"]) > MAX_FILES:
+                state["files"].pop(next(iter(state["files"])))
         elif kind == "detach":
             state["files"].pop(text, None)
         elif kind == "ask":
@@ -346,7 +395,7 @@ def add_screen_tools(agent: Agent):
             state["muted"] = False
             task = state["typed"] = asyncio.create_task(answer_typed(text, speak))
             try:
-                await task
+                return await task
             except asyncio.CancelledError:
                 if not task.cancelled():
                     raise

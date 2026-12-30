@@ -1,21 +1,20 @@
 "use client";
 
-import { useState } from "react";
 import { useCall, useCallStateHooks } from "@stream-io/video-react-sdk";
 import { CaptionsIcon, CaptionsOffIcon } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
+interface ButtonProps {
+    visible: boolean;
+    onToggle: () => void;
+}
 
-// Shows what is being said, using Stream's live transcription
-export const LiveCaptions = () => {
+export const CaptionsButton = ({ visible, onToggle }: ButtonProps) => {
     const call = useCall();
-    const { useCallClosedCaptions, useIsCallCaptioningInProgress } = useCallStateHooks();
-    const captions = useCallClosedCaptions();
+    const { useIsCallCaptioningInProgress } = useCallStateHooks();
     const running = useIsCallCaptioningInProgress();
-    const [visible, setVisible] = useState(false);
 
     const toggle = async () => {
-        setVisible(!visible);
+        onToggle();
         if (visible || running || !call) return;
 
         try {
@@ -26,28 +25,35 @@ export const LiveCaptions = () => {
     };
 
     return (
-        <>
-            <Button variant="secondary" size="sm" onClick={toggle} className="absolute left-0 top-2 z-10">
-                {visible ? <CaptionsOffIcon /> : <CaptionsIcon />}
-                {visible ? "Hide captions" : "Captions"}
-            </Button>
+        <button
+            type="button"
+            onClick={toggle}
+            aria-label={visible ? "Hide captions" : "Show captions"}
+            title={visible ? "Hide captions" : "Show captions"}
+            className={`flex size-9 items-center justify-center rounded-full ${visible ? "bg-primary text-primary-foreground" : "bg-white/10 text-white hover:bg-white/20"}`}
+        >
+            {visible ? <CaptionsOffIcon className="size-4" /> : <CaptionsIcon className="size-4" />}
+        </button>
+    );
+};
 
-            {visible && (
-                <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center px-4">
-                    <div className="max-w-2xl rounded-lg bg-black/75 px-4 py-2 text-center text-sm text-white">
-                        {captions.length === 0 ? (
-                            <p className="text-white/60">Listening...</p>
-                        ) : (
-                            captions.slice(-2).map((caption) => (
-                                <p key={`${caption.speaker_id}-${caption.start_time}`}>
-                                    <span className="font-semibold text-emerald-300">{caption.user.name}: </span>
-                                    {caption.text}
-                                </p>
-                            ))
-                        )}
-                    </div>
-                </div>
+// A strip of its own under the video, so it never covers anyone
+export const CaptionsBar = () => {
+    const { useCallClosedCaptions } = useCallStateHooks();
+    const captions = useCallClosedCaptions();
+
+    return (
+        <div className="flex h-16 shrink-0 flex-col items-center justify-end overflow-hidden rounded-lg bg-[#101213] px-4 py-2 text-center text-sm text-white">
+            {captions.length === 0 ? (
+                <p className="text-white/60">Listening...</p>
+            ) : (
+                captions.slice(-2).map((caption) => (
+                    <p key={`${caption.speaker_id}-${caption.start_time}`} className="max-w-full shrink-0 truncate">
+                        <span className="font-semibold text-emerald-300">{caption.user.name}: </span>
+                        {caption.text}
+                    </p>
+                ))
             )}
-        </>
+        </div>
     );
 };

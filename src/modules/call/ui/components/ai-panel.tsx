@@ -8,7 +8,6 @@ import {
     CheckIcon,
     CopyIcon,
     DownloadIcon,
-    HistoryIcon,
     Loader2Icon,
     PaperclipIcon,
     SparklesIcon,
@@ -19,13 +18,9 @@ import {
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import {
-    DropdownMenu,
-    DropdownMenuContent,
-    DropdownMenuItem,
-    DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import { Textarea } from "@/components/ui/textarea";
+
+import { isAgent } from "./agent-face";
 
 interface Step {
     icon: string;
@@ -36,6 +31,11 @@ interface Step {
 type Item =
     | { kind: "explainer"; id: string; title: string; total: number; steps: Step[]; takeaway: string }
     | { kind: "document"; id: string; title: string; parts: string[]; total: number };
+
+// The conversation in the panel: what was typed, and what the AI produced
+type Entry =
+    | { key: string; role: "user"; text: string; files: string[] }
+    | { key: string; role: "assistant"; id: string };
 
 const QUICK_ACTIONS = [
     { label: "Summarize meeting", text: "Summarise this meeting so far in short bullet points." },
@@ -71,7 +71,7 @@ const asText = (item: Item) => {
 export const AiPanel = () => {
     const call = useCall();
     const [items, setItems] = useState<Item[]>([]);
-    const [selected, setSelected] = useState("");
+    const [entries, setEntries] = useState<Entry[]>([]);
     const [open, setOpen] = useState(false);
     const [input, setInput] = useState("");
     const [files, setFiles] = useState<string[]>([]);
@@ -79,7 +79,7 @@ export const AiPanel = () => {
     const [uploading, setUploading] = useState(false);
     const picker = useRef<HTMLInputElement>(null);
     const { useParticipants } = useCallStateHooks();
-    const agentSpeaking = useParticipants().some((participant) => !participant.isLocalParticipant && participant.isSpeaking);
+    const agentSpeaking = useParticipants().some((participant) => isAgent(participant) && participant.isSpeaking);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [copied, setCopied] = useState("");
@@ -94,7 +94,11 @@ export const AiPanel = () => {
 
             // A new item opens the panel and takes focus
             if (data.action === "explainer" || (data.action === "document" && data.part === 0)) {
-                setSelected(data.id);
+                setEntries((current) =>
+                    current.some((entry) => entry.key === data.id)
+                        ? current
+                        : [...current, { key: data.id, role: "assistant", id: data.id }],
+                );
                 setOpen(true);
                 setCopied("");
             }
@@ -129,13 +133,10 @@ export const AiPanel = () => {
         });
     }, [call]);
 
-    const item = items.find((entry) => entry.id === selected) ?? items[items.length - 1];
-
+    // Follow new content to the bottom
     useEffect(() => {
-        if (item?.kind === "explainer") {
-            latest.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
-    }, [item]);
+        latest.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }, [entries, items, busy, open]);
 
     // Returns true when the request succeeded
     const request = async (body: Record<string, unknown>) => {
@@ -148,9 +149,12 @@ export const AiPanel = () => {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ meetingId: call.id, ...body }),
             });
-            if (res.ok) return true;
-
             const result = await res.json().catch(() => null);
+            if (res.ok) {
+                if (result?.note) setError(result.note);
+                return true;
+            }
+
             setError(result?.error ?? "Something went wrong");
         } catch {
             setError("Could not reach the server");
@@ -160,13 +164,23 @@ export const AiPanel = () => {
     };
 
     const ask = async (text: string) => {
-        if (busy || !text.trim()) return;
+        if (busy || uploading || !text.trim()) return;
 
+        const attached = files;
+        const key = crypto.randomUUID();
+        setEntries((current) => [...current, { key, role: "user", text, files: attached }]);
         setBusy(true);
         setInput("");
+        setFiles([]);
+
         const ok = await request({ kind: "ask", text, speak });
-        // Give the question back if it failed, so it isn't lost
-        if (!ok) setInput(text);
+
+        // Give the question and its files back if it failed, so nothing is lost
+        if (!ok) {
+            setEntries((current) => current.filter((entry) => entry.key !== key));
+            setInput(text);
+            setFiles(attached);
+        }
         setBusy(false);
     };
 
@@ -219,88 +233,25 @@ export const AiPanel = () => {
         URL.revokeObjectURL(url);
     };
 
-    if (!open) {
-        return (
-            <Button onClick={() => setOpen(true)} className="absolute right-0 top-2 z-10">
-                <SparklesIcon />
-                AI assistant{items.length > 0 && ` (${items.length})`}
-            </Button>
-        );
-    }
-
-    return (
-        <aside className="absolute inset-0 z-10 flex min-h-0 flex-col overflow-hidden rounded-lg bg-background text-foreground shadow-sm md:static md:w-[420px] md:shrink-0">
-            <style>{`
-                @keyframes screen-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
-            `}</style>
-
-            <div className="flex items-center gap-1 border-b px-4 py-2">
-                <SparklesIcon className="size-4 text-primary" />
-                <h3 className="mr-auto pl-1 text-sm font-medium">AI assistant</h3>
-
-                {items.length > 1 && (
-                    <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                            <Button variant="ghost" size="icon" aria-label="History" title="History">
-                                <HistoryIcon />
-                            </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className={`max-h-72 w-64 ${NO_SCROLLBAR}`}>
-                            {[...items].reverse().map((entry) => (
-                                <DropdownMenuItem key={entry.id} onSelect={() => setSelected(entry.id)}>
-                                    <span className="truncate">{entry.title}</span>
-                                    {entry.id === item?.id && <CheckIcon className="ml-auto" />}
-                                </DropdownMenuItem>
-                            ))}
-                        </DropdownMenuContent>
-                    </DropdownMenu>
-                )}
-
-                <Button
-                    variant="ghost"
-                    size="icon"
-                    aria-label={speak ? "Turn voice replies off" : "Turn voice replies on"}
-                    title={speak ? "Voice replies on" : "Voice replies off"}
-                    onClick={() => {
-                        if (speak && agentSpeaking) stop();
-                        setSpeak(!speak);
-                    }}
-                >
-                    {speak ? <Volume2Icon /> : <VolumeXIcon />}
-                </Button>
-                <Button variant="ghost" size="icon" aria-label="Close panel" title="Close" onClick={() => setOpen(false)}>
-                    <XIcon />
-                </Button>
+    const renderItem = (item: Item) => (
+        <div className="rounded-lg border p-3" style={{ animation: "screen-in 0.3s ease-out both" }}>
+            <div className="mb-2 flex items-start justify-between gap-2">
+                <h4 className="line-clamp-2 pt-1.5 text-sm font-medium">{item.title}</h4>
+                <div className="flex shrink-0 gap-1">
+                    <Button
+                        variant="ghost"
+                        size="icon"
+                        aria-label="Copy"
+                        title="Copy"
+                        onClick={() => navigator.clipboard.writeText(asText(item)).then(() => setCopied(item.id))}
+                    >
+                        {copied === item.id ? <CheckIcon /> : <CopyIcon />}
+                    </Button>
+                    <Button variant="ghost" size="icon" aria-label="Download" title="Download" onClick={() => download(item)}>
+                        <DownloadIcon />
+                    </Button>
+                </div>
             </div>
-
-            <div className={`min-h-0 flex-1 overflow-y-auto p-4 ${NO_SCROLLBAR}`}>
-                {!item && (
-                    <p className="text-sm text-muted-foreground">
-                        Ask out loud or type below. Attach an image, PDF or text file to ask about it.
-                        Say &quot;show me&quot; for a visual explainer.
-                    </p>
-                )}
-
-                {item && (
-                    <>
-                        <div className="mb-3 flex items-start justify-between gap-2">
-                            <h4 className="pt-1.5 text-sm font-medium">{item.title}</h4>
-                            <div className="flex shrink-0 gap-1">
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    aria-label="Copy"
-                                    title="Copy"
-                                    onClick={() => navigator.clipboard.writeText(asText(item)).then(() => setCopied(item.id))}
-                                >
-                                    {copied === item.id ? <CheckIcon /> : <CopyIcon />}
-                                </Button>
-                                <Button variant="ghost" size="icon" aria-label="Download" title="Download" onClick={() => download(item)}>
-                                    <DownloadIcon />
-                                </Button>
-                            </div>
-                        </div>
-
                         {item.kind === "document" ? (
                             <div className="space-y-3 text-sm leading-relaxed [&_a]:underline [&_h1]:text-lg [&_h1]:font-semibold [&_h2]:font-semibold [&_h3]:font-semibold [&_p]:whitespace-pre-line [&_ol]:list-decimal [&_ol]:pl-5 [&_ul]:list-disc [&_ul]:pl-5 [&_code]:font-mono [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-sidebar [&_pre]:p-3 [&_pre]:text-white">
                                 <Markdown>{item.parts.join("")}</Markdown>
@@ -320,8 +271,7 @@ export const AiPanel = () => {
                                 {item.steps.map((step, index) => (
                                     <div
                                         key={`${item.id}-${index}`}
-                                        ref={index === item.steps.length - 1 ? latest : null}
-                                        className={`mb-3 flex gap-3 rounded-lg border p-3 ${!item.takeaway && index === item.steps.length - 1 ? "border-primary bg-primary/10" : "bg-background"}`}
+                                                                                className={`mb-3 flex gap-3 rounded-lg border p-3 ${!item.takeaway && index === item.steps.length - 1 ? "border-primary bg-primary/10" : "bg-background"}`}
                                         style={{ animation: "screen-in 0.5s ease-out both" }}
                                     >
                                         <span className="text-2xl">{step.icon}</span>
@@ -343,8 +293,86 @@ export const AiPanel = () => {
                                 )}
                             </>
                         )}
-                    </>
+        </div>
+    );
+
+    if (!open) {
+        return (
+            <Button onClick={() => setOpen(true)} className="absolute right-0 top-2 z-10">
+                <SparklesIcon />
+                AI assistant
+            </Button>
+        );
+    }
+
+    return (
+        <aside className="absolute inset-0 z-10 flex min-h-0 flex-col overflow-hidden rounded-lg bg-background text-foreground shadow-sm md:static md:w-[420px] md:shrink-0">
+            <style>{`
+                @keyframes screen-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+            `}</style>
+
+            <div className="flex items-center gap-1 border-b px-4 py-2">
+                <SparklesIcon className="size-4 text-primary" />
+                <h3 className="mr-auto pl-1 text-sm font-medium">AI assistant</h3>
+
+                <Button
+                    variant="ghost"
+                    size="icon"
+                    aria-label={speak ? "Turn voice replies off" : "Turn voice replies on"}
+                    title={speak ? "Voice replies on" : "Voice replies off"}
+                    onClick={() => {
+                        if (speak && agentSpeaking) stop();
+                        setSpeak(!speak);
+                    }}
+                >
+                    {speak ? <Volume2Icon /> : <VolumeXIcon />}
+                </Button>
+                <Button variant="ghost" size="icon" aria-label="Close panel" title="Close" onClick={() => setOpen(false)}>
+                    <XIcon />
+                </Button>
+            </div>
+
+            <div className={`min-h-0 flex-1 space-y-4 overflow-y-auto p-4 ${NO_SCROLLBAR}`}>
+                {entries.length === 0 && (
+                    <div className="flex h-full flex-col items-center justify-center gap-2 text-center">
+                        <div className="flex size-12 items-center justify-center rounded-full bg-primary/10">
+                            <SparklesIcon className="size-6 text-primary" />
+                        </div>
+                        <p className="text-sm font-medium">How can I help?</p>
+                        <p className="max-w-64 text-sm text-muted-foreground">
+                            Ask out loud or type below. Attach a file to ask about it, or say &quot;show me&quot; for a visual.
+                        </p>
+                    </div>
                 )}
+
+                {entries.map((entry) => {
+                    if (entry.role === "user") {
+                        return (
+                            <div key={entry.key} className="flex flex-col items-end gap-1">
+                                {entry.files.map((name) => (
+                                    <span key={name} className="flex max-w-[85%] items-center gap-1 rounded-md border px-2 py-1 text-xs">
+                                        <PaperclipIcon className="size-3 shrink-0" />
+                                        <span className="truncate">{name}</span>
+                                    </span>
+                                ))}
+                                <p className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-primary px-3 py-2 text-sm text-primary-foreground">
+                                    {entry.text}
+                                </p>
+                            </div>
+                        );
+                    }
+
+                    const item = items.find((candidate) => candidate.id === entry.id);
+                    return item ? <div key={entry.key}>{renderItem(item)}</div> : null;
+                })}
+
+                {busy && (
+                    <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                        <Loader2Icon className="size-4 animate-spin" />
+                        Working on it...
+                    </div>
+                )}
+                <div ref={latest} />
             </div>
 
             <div className="space-y-2 border-t p-3">
@@ -411,7 +439,6 @@ export const AiPanel = () => {
                         {busy || agentSpeaking ? (
                             <Button type="button" variant="destructive" size="sm" onClick={stop}>
                                 <SquareIcon />
-                                Stop
                             </Button>
                         ) : (
                             <Button type="submit" size="icon" aria-label="Send" disabled={!input.trim()}>

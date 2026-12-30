@@ -3,7 +3,8 @@ import Image from "next/image";
 
 import { CallControls, SpeakerLayout } from "@stream-io/video-react-sdk";
 
-import { VisualBoard } from "./visual-board";
+import { AiPanel } from "./ai-panel";
+import { LiveCaptions } from "./live-captions";
 
 interface Props {
     onLeave: () => void;
@@ -23,11 +24,13 @@ export const CallActive = ({ onLeave, meetingName } : Props) => {
                 </h4>
             </div>
 
-            <div className="relative flex-1 min-h-0 flex flex-col justify-center">
-                <SpeakerLayout />
-                <VisualBoard />
+            <div className="relative flex flex-1 min-h-0 gap-4 py-2">
+                <div className="relative flex-1 min-w-0 flex flex-col justify-center">
+                    <SpeakerLayout />
+                    <LiveCaptions />
+                </div>
+                <AiPanel />
             </div>
-
             <div className="bg-[#101213] rounded-full px-4">
                 <CallControls onLeave={onLeave}/>
             </div>

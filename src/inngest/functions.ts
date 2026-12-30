@@ -2,15 +2,13 @@ import JSONL from "jsonl-parse-stringify";
 
 import { inngest } from "./client";
 import { StreamTranscriptionItem } from "@/modules/meetings/types";
-import { createAgent, gemini, TextMessage } from "@inngest/agent-kit";
+import OpenAI from "openai";
 
 import { db } from "@/db";
 import { agents, meetings, user } from "@/db/schema";
 import { eq, inArray } from "drizzle-orm";
 
-const summarizer = createAgent({
-  name: "summarizer",
-  system: `
+const SUMMARY_PROMPT = `
         You are an expert summarizer. You write readable, concise, simple content. You are given a transcript of a meeting and you need to summarize it.
 
         Use the following markdown structure for every output:
@@ -30,9 +28,7 @@ const summarizer = createAgent({
         #### Next Section
         - Feature X automatically does Y
         - Mention of integration with Z
-    `.trim(),
-  model: gemini({ model: "gemini-3.1-flash-lite", apiKey: process.env.GEMINI_API_KEY }),
-});
+    `.trim();
 
 export const meetingsProcessing = inngest.createFunction(
   { id: "meetings/processing" },
@@ -96,16 +92,36 @@ export const meetingsProcessing = inngest.createFunction(
       });
     });
 
-    const { output } = await summarizer.run(
-      "Summerize the following transscript: " +
-        JSON.stringify(transcriptWithSpeakers),
-    );
+    const summary = await step.run("summarize", async () => {
+      // Gemini through its OpenAI-compatible endpoint
+      const client = new OpenAI({
+        apiKey: process.env.GEMINI_API_KEY!,
+        baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+      });
+
+      const completion = await client.chat.completions.create({
+        model: "gemini-3.1-flash-lite",
+        messages: [
+          { role: "system", content: SUMMARY_PROMPT },
+          {
+            role: "user",
+            content:
+              "Summarize the following transcript: " +
+              JSON.stringify(transcriptWithSpeakers),
+          },
+        ],
+      });
+
+      const text = completion.choices[0]?.message.content;
+      if (!text) throw new Error("Gemini returned an empty summary");
+      return text;
+    });
 
     await step.run("save-summary", async () => [
       await db
         .update(meetings)
         .set({
-          summary: (output[0] as TextMessage).content as string,
+          summary,
           status: "completed",
         })
         .where(eq(meetings.id, event.data.meetingId)),

@@ -20,7 +20,7 @@ export async function POST(req: NextRequest) {
         typeof meetingId !== "string" ||
         typeof text !== "string" ||
         text.length > 2000 ||
-        !["ask", "stop", "attach", "detach"].includes(kind) ||
+        !["ask", "stop", "attach", "detach", "continue", "replay"].includes(kind) ||
         (kind === "ask" && !text.trim()) ||
         // about 4 MB of file once base64 encoded
         (kind === "attach" && !(typeof file?.data === "string" && file.data.length <= 5_600_000))

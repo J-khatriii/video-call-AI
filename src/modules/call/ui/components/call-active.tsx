@@ -1,12 +1,20 @@
 import { useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
-
-import { CallControls, SpeakerLayout } from "@stream-io/video-react-sdk";
+import {
+    CancelCallButton,
+    OwnCapability,
+    ReactionsButton,
+    RecordCallButton,
+    Restricted,
+    ScreenShareButton,
+    ToggleAudioPublishingButton,
+    ToggleVideoPublishingButton,
+} from "@stream-io/video-react-sdk";
 
 import { AiPanel } from "./ai-panel";
-import { AgentPlaceholder } from "./agent-face";
-import { CaptionsBar, CaptionsButton } from "./live-captions";
+import { CaptionsButton, Captions } from "./live-captions";
+import { Stage } from "./stage";
 
 interface Props {
     onLeave: () => void;
@@ -22,24 +30,38 @@ export const CallActive = ({ onLeave, meetingName } : Props) => {
                 <Link href="/" className="flex items-center justify-center p-1 bg-white/10 rounded-full w-fit">
                     <Image src="/logo.svg" width={22} height={22} alt="Logo" />
                 </Link>
-                
-                <h4 className="text-base">
-                    {meetingName}
-                </h4>
+                <h4 className="text-base">{meetingName}</h4>
             </div>
-
             <div className="relative flex flex-1 min-h-0 gap-4 py-2">
-                <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
-                    <div className="flex min-h-0 flex-1 flex-col justify-center overflow-hidden [&_.str-video\_\_participant-view]:max-h-[calc(100vh-280px)]">
-                        <SpeakerLayout VideoPlaceholder={AgentPlaceholder} />
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+                    <div className="min-h-0 flex-1">
+                        <Stage />
                     </div>
-                    {captions && <CaptionsBar />}
+                    <Captions visible={captions} />
                 </div>
                 <AiPanel />
             </div>
-            <div className="bg-[#101213] rounded-full px-4 flex items-center justify-center gap-2">
-                <CallControls onLeave={onLeave}/>
-                <CaptionsButton visible={captions} onToggle={() => setCaptions((value) => !value)} />
+            <div className="bg-[#101213] rounded-full px-4">
+                {/* Stream's own buttons, without the "you are muted" pop-up that CallControls adds */}
+                <div className="str-video__call-controls">
+                    <Restricted requiredGrants={[OwnCapability.SEND_AUDIO]}>
+                        <ToggleAudioPublishingButton />
+                    </Restricted>
+                    <Restricted requiredGrants={[OwnCapability.SEND_VIDEO]}>
+                        <ToggleVideoPublishingButton />
+                    </Restricted>
+                    <Restricted requiredGrants={[OwnCapability.CREATE_REACTION]}>
+                        <ReactionsButton />
+                    </Restricted>
+                    <Restricted requiredGrants={[OwnCapability.SCREENSHARE]}>
+                        <ScreenShareButton />
+                    </Restricted>
+                    <Restricted requiredGrants={[OwnCapability.START_RECORD_CALL, OwnCapability.STOP_RECORD_CALL]}>
+                        <RecordCallButton />
+                    </Restricted>
+                    <CaptionsButton visible={captions} onToggle={() => setCaptions((value) => !value)} />
+                    <CancelCallButton onLeave={onLeave} />
+                </div>
             </div>
         </div>
     );

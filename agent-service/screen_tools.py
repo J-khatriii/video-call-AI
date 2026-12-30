@@ -2,10 +2,12 @@
 
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
 import uuid
+import xml.etree.ElementTree as ElementTree
 
 from google import genai
 from google.genai import types
@@ -15,7 +17,8 @@ from vision_agents.core.agents.events import UserTranscriptEvent
 
 log = logging.getLogger("meet-agent")
 
-DEFAULT_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_MODEL = "gemini-3.8-flash"  # much better answers
+BACKUP_MODEL = "gemini-3.1-flash-lite"  # used if the first is busy or out of free quota
 
 SCREEN_RULES = """
 Your instructions above define your role and what you help with. They always come first:
@@ -29,8 +32,19 @@ opinions, yes or no questions, quick facts, or anything you can answer in a few 
 Use write_content when the user wants something to read or copy: code, an email, a message,
 a list, a plan or a draft, or asks you to change the one already on screen.
 
-Use explain_visually only when the user asks to see, show, draw or visualise something, or
-asks for a detailed or step by step explanation of a process.
+Use explain_visually only when the user asks to be taught, or to see, show, draw or
+visualise something, or asks for a step by step explanation. It plays an animated lesson.
+Be a knowledgeable expert, not a search snippet. When someone wants help with a real task,
+give exact quantities, timings and temperatures, explain why each thing matters, and warn
+about common mistakes. This applies even where you were told to be concise.
+
+Before teaching how to do something that depends on their choices (which version, how many
+people, what they already have or know), ask one or two short questions and wait for the
+answer. Then call explain_visually and put their answers in the topic. Skip the questions if
+they already told you, or say to just show them. "How to make" or "how do I build" requests
+with several steps are lessons. After a lesson, offer to go deeper and discuss follow-ups.
+
+Use continue_lesson when a lesson was interrupted and the user wants to carry on.
 
 People can attach images, PDFs and text files in the side panel. You cannot see them
 yourself: when asked about a file, image or document they shared, call read_attachments.
@@ -40,11 +54,43 @@ then stop, and never call a tool for them.
 """.strip()
 
 
-class Step(BaseModel):
-    icon: str
+class Actor(BaseModel):
+    id: str
+    emoji: str
+    label: str
+    x: int
+    y: int
+    effect: str
+
+
+class Arrow(BaseModel):
+    start: str
+    end: str
+    label: str
+    carries: str
+
+
+class Card(BaseModel):
+    emoji: str
+    title: str
+    detail: str
+
+
+class Fact(BaseModel):
+    value: str
+    label: str
+
+
+class Scene(BaseModel):
+    layout: str
     heading: str
-    points: list[str]
     narration: str
+    actors: list[Actor]
+    arrows: list[Arrow]
+    cards: list[Card]
+    facts: list[Fact]
+    tip: str
+    mistake: str
 
 
 class Written(BaseModel):
@@ -56,17 +102,63 @@ class Explainer(BaseModel):
     allowed: bool
     refusal: str
     title: str
-    steps: list[Step]
+    scenes: list[Scene]
     takeaway: str
+    question: str
 
 
 EXPLAINER_PROMPT = (
-    "Create a visual explainer of 3 to 5 steps. Be specific: name the real parts, say what "
-    "actually happens and why, and use one concrete running example across the steps. "
-    "For each step: icon is one emoji; heading is at most 6 words; points are 2 or 3 facts "
-    "of at most 16 words each; narration is what a presenter says aloud for this step, "
-    "in at most 2 short sentences. takeaway is one sentence."
+    "You are an expert teacher making a narrated visual lesson for an adult. Teach it "
+    "properly, in 6 to 9 scenes: what we are making or learning and why, what is needed with "
+    "exact amounts, then each stage in order with real quantities, times and temperatures, "
+    "how to tell it is going right, common mistakes, and how to finish. State any "
+    "assumption you make, such as the number of servings. "
+    "Each scene has a layout. 'cards': 2 to 6 cards (ingredients, tools, options, a checklist "
+    "or a comparison), each with an emoji, a title of at most 4 words and a detail of at most "
+    "12 words; leave actors and arrows empty. 'flow': show something happening, with 2 to 4 "
+    "actors (emoji, label of at most 3 words, x and y from 0 to 100, at least 30 apart, "
+    "effect one of none, pulse, shake, bounce, spin) joined by arrows (label of at most 3 "
+    "words, carries is a travelling emoji or empty); leave cards empty. Mix both layouts and "
+    "reuse actor ids so things move between scenes. "
+    "facts: up to 3 key numbers for the scene, such as value '10 min', label 'boil'; may be "
+    "empty. tip: a useful insider tip, or empty. mistake: what goes wrong if careless, or "
+    "empty. heading is at most 6 words. narration is what the teacher says aloud: 2 to 4 "
+    "natural sentences that explain why, adding to what is on screen rather than reading it. "
+    "takeaway is one sentence. question asks what the viewer wants to go deeper on or checks "
+    "they understood."
 )
+
+ART_PROMPT = (
+    "You are a motion graphics illustrator. Draw ONE animated SVG for one scene of a lesson. "
+    "Return only the SVG code. Root: <svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 800 450'>, "
+    "with its own background. Draw the real things in this scene as detailed illustrations "
+    "built from paths and shapes with gradients and shading. No emoji, and not just boxes "
+    "with labels. Animate what actually happens, using CSS keyframes or SMIL: for example "
+    "liquid pouring, bubbles and steam rising, a knife chopping, data travelling, gears "
+    "turning. Bring parts in one after another, then keep the key motion looping. Pick the "
+    "composition that suits this scene, such as a close-up, a cross-section, a before and "
+    "after, a timeline, a chart or a wide view, and do not repeat the previous scene's. "
+    "Keep text short and at least 20px, inside the frame, never overlapping. No scripts, no "
+    "external images, fonts or links, no foreignObject. Keep it under 9000 characters."
+)
+
+
+def clean_svg(text: str) -> str:
+    """Return the drawing if it is a usable SVG, otherwise an empty string."""
+    start, end = text.find("<svg"), text.rfind("</svg>")
+    if start < 0 or end < 0:
+        return ""
+    svg = text[start : end + 6]
+    if len(svg) > 30000 or "<!DOCTYPE" in svg or "<!ENTITY" in svg:
+        return ""
+    if "xmlns=" not in svg.split(">", 1)[0]:
+        svg = svg.replace("<svg", "<svg xmlns='http://www.w3.org/2000/svg'", 1)
+    try:
+        ElementTree.fromstring(svg)  # a broken drawing would show as a broken image
+    except ElementTree.ParseError:
+        return ""
+    return svg
+
 
 WRITER_PROMPT = (
     "You write what appears on a meeting screen and what the agent says about it. "
@@ -75,7 +167,7 @@ WRITER_PROMPT = (
     "use tables. Do not invent names, dates or facts you were not given; use [placeholders]. "
     "If the request is a question, answer it directly and concisely. "
     "spoken: what the agent says aloud, in plain sentences without Markdown. For a question, "
-    "the answer itself in at most 80 words. For code, emails or documents, one or two "
+    "the answer itself in at most 150 words. For code, emails or documents, one or two "
     "sentences about what you wrote."
 )
 
@@ -92,7 +184,7 @@ def scope(instructions: str) -> str:
 
 # Typed requests containing these become a visual explainer
 VISUAL_REQUEST = re.compile(
-    r"\b(show me|visuali[sz]e|visually|diagram|draw|step[- ]by[- ]step)\b", re.IGNORECASE
+    r"\b(how (to|do (i|you)) (make|cook|bake|prepare|build|set up|install|fix)|teach me|tutorial|lesson|animate|show me|visuali[sz]e|visually|diagram|draw|step[- ]by[- ]step)\b", re.IGNORECASE
 )
 MAX_FILES = 3
 MAX_FILE_BYTES = 4 * 1024 * 1024
@@ -113,7 +205,11 @@ def file_part(name: str, mime: str, data: str) -> types.Part:
 
 
 async def generate(
-    prompt: str, system: str, schema: type[BaseModel] | None = None, files: list | None = None
+    prompt: str,
+    system: str,
+    schema: type[BaseModel] | None = None,
+    files: list | None = None,
+    timeouts: tuple[int, int] = (18, 9),
 ) -> str:
     """Ask the text model for content. The voice model is not good at long writing."""
     config = types.GenerateContentConfig(system_instruction=system)
@@ -121,17 +217,43 @@ async def generate(
         config.response_mime_type = "application/json"
         config.response_schema = schema
     client = genai.Client()
-    response = await asyncio.wait_for(
-        client.aio.models.generate_content(
-            model=os.getenv("CONTENT_MODEL", DEFAULT_MODEL),
-            contents=[*(files or []), prompt],
-            config=config,
-        ),
-        timeout=25,
-    )
-    if not response.text:
-        raise ValueError("The model returned nothing")
-    return response.text
+    models = [os.getenv("CONTENT_MODEL", DEFAULT_MODEL), BACKUP_MODEL]
+
+    for model, timeout in zip(models, timeouts):
+        try:
+            response = await asyncio.wait_for(
+                client.aio.models.generate_content(
+                    model=model, contents=[*(files or []), prompt], config=config
+                ),
+                timeout=timeout,
+            )
+            if not response.text:
+                raise ValueError("The model returned nothing")
+            return response.text
+        except Exception as error:
+            if model == models[-1]:
+                raise
+            log.warning("%s failed (%s), trying %s", model, type(error).__name__, BACKUP_MODEL)
+    raise AssertionError("unreachable")
+
+
+def fit(event: dict) -> dict:
+    """Stream rejects custom events over 5KB, so trim long text (non-Latin text is bulky)."""
+
+    def trim(value, limit: int):
+        if isinstance(value, str):
+            return value[:limit]
+        if isinstance(value, list):
+            return [trim(item, limit) for item in value]
+        if isinstance(value, dict):
+            return {key: trim(item, limit) for key, item in value.items()}
+        return value
+
+    limit = 600
+    while len(json.dumps(event)) > 4800 and limit > 20:
+        limit = int(limit * 0.8)
+        event = trim(event, limit)
+    return event
 
 
 def queued_seconds(agent: Agent) -> float:
@@ -183,6 +305,8 @@ def add_screen_tools(agent: Agent, instructions: str):
         "heard": 0,
         "files": {},  # name -> part
         "typed": None,  # the typed request being worked on
+        "lesson": None,
+        "preparing": None,
         "muted": False,
     }
     llm = agent.llm
@@ -206,11 +330,48 @@ def add_screen_tools(agent: Agent, instructions: str):
         async for _ in llm.simple_response(f"[Narrator] {instruction}"):
             pass
 
+    captions: dict = {"text": {}, "timers": set(), "flush": None}
+    emit_transcript = llm._emit_agent_speech_transcription
+
+    def queue_caption(who: str, text: str) -> None:
+        """Collect words and send them a few times a second."""
+        captions["text"][who] = captions["text"].get(who, "") + text
+
+        async def flush() -> None:
+            await asyncio.sleep(0.3)
+            waiting, captions["text"] = captions["text"], {}
+            captions["flush"] = None
+            for speaker, words in waiting.items():
+                await send("caption", who=speaker[:80], text=words[-300:])
+
+        if captions["flush"] is None:
+            captions["flush"] = asyncio.create_task(flush())
+
+    def agent_transcript(text, *args, **kwargs):
+        emit_transcript(text, *args, **kwargs)
+        if state["muted"]:
+            return
+        # The words arrive before they are heard, so wait as long as the queued audio
+        loop = asyncio.get_running_loop()
+
+        def show() -> None:
+            captions["timers"].discard(timer)
+            queue_caption("agent", text)
+
+        timer = loop.call_later(queued_seconds(agent), show)
+        captions["timers"].add(timer)
+
+    llm._emit_agent_speech_transcription = agent_transcript
+
     async def stop() -> None:
         """Cancel the current question: its generation, narration and speech."""
         if state["typed"]:
             state["typed"].cancel()
+        stop_preparing()
         stop_narration()
+        for timer in captions["timers"]:
+            timer.cancel()
+        captions["timers"].clear()
         if llm._agent_audio_started:
             state["muted"] = True
         await llm.interrupt()
@@ -221,72 +382,147 @@ def add_screen_tools(agent: Agent, instructions: str):
         return list(state["files"].values())
 
     async def send(action: str, **data) -> None:
-        await agent.send_custom_event({"type": "screen", "action": action, **data})
+        await agent.send_custom_event(fit({"type": "screen", "action": action, **data}))
 
     def stop_narration() -> None:
         task = state["narration"]
         if task and not task.done():
             task.cancel()
 
-    async def narrate(board: str, explainer: Explainer, after_intro: bool, speak: bool) -> None:
-        """Show one step, wait until it has been spoken, then show the next."""
-        steps = explainer.steps[:5]
-        shown = 0
+    async def draw(explainer: Explainer, index: int) -> str:
+        scene = explainer.scenes[index]
+        previous = explainer.scenes[index - 1].heading if index else "none"
+        brief = (
+            f"Lesson: {explainer.title}\nPrevious scene: {previous}\nThis scene: {scene.heading}\n"
+            f"The teacher says: {scene.narration}\n"
+            f"Things to show: {[card.title for card in scene.cards] + [actor.label for actor in scene.actors]}\n"
+            f"Key numbers: {[f'{fact.value} {fact.label}' for fact in scene.facts]}"
+        )
+        try:
+            return clean_svg(await generate(brief, ART_PROMPT, timeouts=(30, 20)))
+        except Exception as error:
+            log.warning("No drawing for scene %d (%s)", index, type(error).__name__)
+            return ""
 
-        async def show_next() -> None:
-            nonlocal shown
-            step = steps[shown]
+    def artwork(lesson: dict, index: int) -> asyncio.Task:
+        """Start drawing a scene, once. Replays reuse the result."""
+        if index not in lesson["art"]:
+            lesson["art"][index] = asyncio.create_task(draw(lesson["explainer"], index))
+        return lesson["art"][index]
+
+    async def send_art(board: str, index: int, svg: str) -> None:
+        parts = [svg[i : i + 700] for i in range(0, len(svg), 700)]
+        for number, part in enumerate(parts):
+            await send("art", id=board, index=index, part=number, parts=len(parts), text=part)
+
+    async def narrate(after_intro: bool, speak: bool) -> None:
+        """Play the current lesson from where it is, one scene at a time."""
+        lesson = state["lesson"]
+        board, explainer = lesson["board"], lesson["explainer"]
+        scenes = explainer.scenes[:9]
+
+        async def show(index: int) -> None:
+            scene = scenes[index]
+            # Stopping the narration must not throw away a drawing in progress
+            svg = await asyncio.shield(artwork(lesson, index))
+            if index + 1 < len(scenes):
+                artwork(lesson, index + 1)  # draw the next one while this one is narrated
+            if svg:
+                await send_art(board, index, svg)
+            actors = [
+                {**actor.model_dump(), "id": actor.id[:20], "emoji": actor.emoji[:8], "label": actor.label[:24]}
+                for actor in scene.actors[:4]
+            ]
+            arrows = [
+                {**arrow.model_dump(), "label": arrow.label[:24], "carries": arrow.carries[:8]}
+                for arrow in scene.arrows[:4]
+            ]
+            cards = [
+                {"emoji": card.emoji[:8], "title": card.title[:40], "detail": card.detail[:90]}
+                for card in scene.cards[:6]
+            ]
             await send(
                 "step",
                 id=board,
-                index=shown,
-                icon=step.icon[:8],
-                heading=step.heading[:80],
-                points=[point[:200] for point in step.points[:3]],
+                index=index,
+                icon=(cards or actors or [{"emoji": ""}])[0]["emoji"],
+                heading=scene.heading[:60],
+                points=[scene.narration[:600]],
+                scene={
+                    "layout": "cards" if cards else "flow",
+                    "actors": actors,
+                    "arrows": arrows,
+                    "cards": cards,
+                    "facts": [{"value": f.value[:14], "label": f.label[:24]} for f in scene.facts[:3]],
+                    "tip": scene.tip[:160],
+                    "mistake": scene.mistake[:160],
+                },
             )
-            shown += 1
 
         try:
-            if not speak:
-                while shown < len(steps):
-                    await show_next()
-                    await asyncio.sleep(1.5)
-                await send("done", id=board, takeaway=explainer.takeaway[:300])
-                return
             if after_intro:
-                await wait_for_speech(agent)  # the short "let me show you"
-            while shown < len(steps):
-                narration = steps[shown].narration
-                await show_next()
-                state["heard"] = 0
-                await say(f"Say this to the meeting, naturally, then stop: {narration}")
-                await wait_for_speech(agent)
+                await wait_for_speech(agent, start_timeout=1)  # let the short reply finish
+            while lesson["next"] < len(scenes):
+                index = lesson["next"]
+                await show(index)
+                if speak:
+                    state["heard"] = 0
+                    await say(f"Say this to the meeting, naturally, then stop: {scenes[index].narration}")
+                    await wait_for_speech(agent)
+                else:
+                    await asyncio.sleep(4)
+                lesson["next"] = index + 1
             await send("done", id=board, takeaway=explainer.takeaway[:300])
+            if speak and explainer.question:
+                await say(f"Ask the viewer this, then wait for their answer: {explainer.question[:300]}")
         except asyncio.CancelledError:
-            # Interrupted: show the rest at once so nothing is lost
-            while shown < len(steps):
-                await show_next()
-            await send("done", id=board, takeaway=explainer.takeaway[:300])
+            if lesson["next"] < len(scenes):
+                await send("paused", id=board)
         except Exception:
             log.exception("Narration failed")
 
-    async def make_explainer(topic: str, after_intro: bool, speak: bool = True) -> bool:
+    def play(after_intro: bool = False, speak: bool = True) -> None:
         stop_narration()
-        context = recent_conversation(agent, 10)
-        prompt = f"{topic}\n\nRecent conversation, for context only:\n{context}" if context else topic
-        explainer = Explainer.model_validate_json(
-            await generate(prompt, EXPLAINER_PROMPT + scope(instructions), Explainer, files=files())
-        )
+        state["narration"] = asyncio.create_task(narrate(after_intro, speak))
+
+    async def make_explainer(topic: str, after_intro: bool, speak: bool = True) -> None:
+        stop_narration()
+        context = recent_conversation(agent, 20)
+        prompt = f"{topic}\n\nRecent conversation, for context:\n{context}" if context else topic
+        board = uuid.uuid4().hex[:8]
+        await send("explainer", id=board, title=topic[:100], total=0)
+        try:
+            explainer = Explainer.model_validate_json(
+                await generate(
+                    prompt,
+                    EXPLAINER_PROMPT + scope(instructions),
+                    Explainer,
+                    files=files(),
+                    timeouts=(60, 30),
+                )
+            )
+        except BaseException:
+            await send("cancel", id=board)
+            raise
         if not explainer.allowed:
-            board = uuid.uuid4().hex[:8]
-            await send_document(board, topic, explainer.refusal)
+            await send("cancel", id=board)
+            await send_document(board + "x", topic, explainer.refusal)
             if speak:
                 await say(f"Say this aloud, then stop: {explainer.refusal}")
-            return False
-        board = uuid.uuid4().hex[:8]
-        await send("explainer", id=board, title=explainer.title[:100], total=len(explainer.steps[:5]))
-        state["narration"] = asyncio.create_task(narrate(board, explainer, after_intro, speak))
-        return True
+            return
+        await send("explainer", id=board, title=explainer.title[:100], total=len(explainer.scenes[:9]))
+        if state["lesson"]:
+            for task in state["lesson"]["art"].values():
+                task.cancel()
+        lesson = state["lesson"] = {"board": board, "explainer": explainer, "next": 0, "art": {}}
+        # Have the first picture ready before the agent starts talking
+        await asyncio.shield(artwork(lesson, 0))
+        play(after_intro, speak)
+
+    def stop_preparing() -> None:
+        task = state["preparing"]
+        if task and not task.done():
+            task.cancel()
 
     async def send_document(board: str, title: str, text: str) -> None:
         # Stream limits a custom event to 5KB, so long content goes in pieces
@@ -315,14 +551,17 @@ def add_screen_tools(agent: Agent, instructions: str):
     )
     async def explain_visually(topic: str) -> str:
         log.info("explain_visually: %s", topic)
-        try:
-            started = await make_explainer(topic, after_intro=True)
-        except Exception:
-            log.exception("Could not create the explainer")
-            return "The visual failed. Answer out loud instead, briefly."
-        if not started:
-            return "That is outside your role. Say nothing more."
-        return "Say only 'Let me show you.' The program will then tell you what to say."
+        stop_preparing()
+
+        async def prepare() -> None:
+            try:
+                await make_explainer(topic, after_intro=True)
+            except Exception:
+                log.exception("Could not create the explainer")
+                await say("Tell them briefly that the lesson could not be prepared, then stop.")
+
+        state["preparing"] = asyncio.create_task(prepare())
+        return "Say only one short sentence: you are preparing the lesson. The program then tells you what to say."
 
     @agent.llm.register_function(
         description="Write something on the meeting screen for the user to read or copy: code, "
@@ -356,6 +595,15 @@ def add_screen_tools(agent: Agent, instructions: str):
             log.exception("Could not read the attachments")
             return "Reading the file failed. Tell the user briefly."
 
+    @agent.llm.register_function(
+        description="Carry on with the animated lesson after it was interrupted."
+    )
+    async def continue_lesson() -> str:
+        if not state["lesson"] or state["lesson"]["next"] >= len(state["lesson"]["explainer"].scenes[:9]):
+            return "There is no unfinished lesson."
+        play(after_intro=True)
+        return "Say only 'Let's carry on.' The program will then tell you what to say."
+
     async def answer_typed(text: str, speak: bool) -> dict:
         if VISUAL_REQUEST.search(text):
             await make_explainer(text, after_intro=False, speak=speak)
@@ -380,6 +628,19 @@ def add_screen_tools(agent: Agent, instructions: str):
         log.info("panel %s: %s", kind, text[:100])
         if kind == "stop":
             await stop()
+        elif kind in ("continue", "replay") and state["lesson"]:
+            await stop()
+            state["muted"] = False
+            if kind == "replay":
+                state["lesson"]["next"] = 0
+                explainer = state["lesson"]["explainer"]
+                await send(
+                    "explainer",
+                    id=state["lesson"]["board"],
+                    title=explainer.title[:100],
+                    total=len(explainer.scenes[:9]),
+                )
+            play(speak=speak)
         elif kind == "attach" and file:
             name = str(file["name"])[:80]
             part = file_part(name, str(file["type"]), file["data"])
@@ -407,6 +668,8 @@ def add_screen_tools(agent: Agent, instructions: str):
         return {}
 
     async def on_user_transcript(event: UserTranscriptEvent) -> None:
+        participant = event.participant
+        queue_caption(getattr(participant, "user_id", "") or "user", event.text)
         # If someone starts talking over the explainer, stop narrating
         # The transcript arrives in small pieces, so count words across them
         state["muted"] = False

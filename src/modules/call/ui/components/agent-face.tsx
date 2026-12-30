@@ -75,7 +75,7 @@ const Face = ({ participant }: { participant: StreamVideoParticipant }) => {
                     ref={ring}
                     className={`absolute inset-0 rounded-full blur-xl transition-colors ${speaking ? "bg-emerald-400/60" : me?.isSpeaking ? "bg-sky-400/40" : "bg-emerald-400/15"}`}
                 />
-                <svg viewBox="0 0 120 120" className="relative size-32 md:size-44" role="img" aria-label={`${participant.name}: ${state}`}>
+                <svg viewBox="0 0 120 120" className="relative" style={{ width: "clamp(3.5rem, 45cqmin, 11rem)", height: "clamp(3.5rem, 45cqmin, 11rem)" }} role="img" aria-label={`${participant.name}: ${state}`}>
                     <circle cx="60" cy="60" r="56" className="fill-sidebar stroke-emerald-400" strokeWidth="3" />
                     {[40, 80].map((x) => (
                         <ellipse
@@ -91,7 +91,7 @@ const Face = ({ participant }: { participant: StreamVideoParticipant }) => {
                     <rect ref={mouth} x="40" y="79" width="40" height="6" rx="6" className="fill-emerald-300" />
                 </svg>
             </div>
-            <span className="rounded-full bg-black/50 px-3 py-1 text-xs text-white">{state}</span>
+            <span className="rounded-full bg-black/50 px-3 py-1 text-xs text-white [@container(max-height:11rem)]:hidden">{state}</span>
         </div>
     );
 };

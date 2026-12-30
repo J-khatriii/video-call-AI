@@ -92,14 +92,14 @@ export const AiPanel = () => {
             const data = event.custom;
             if (data?.type !== "screen") return;
 
-            // A new item opens the panel and takes focus
+            // New writing opens the panel; lessons play on the stage instead
             if (data.action === "explainer" || (data.action === "document" && data.part === 0)) {
                 setEntries((current) =>
                     current.some((entry) => entry.key === data.id)
                         ? current
                         : [...current, { key: data.id, role: "assistant", id: data.id }],
                 );
-                setOpen(true);
+                if (data.action === "document") setOpen(true);
                 setCopied("");
             }
 
@@ -298,9 +298,9 @@ export const AiPanel = () => {
 
     if (!open) {
         return (
-            <Button onClick={() => setOpen(true)} className="absolute right-0 top-2 z-10">
+            <Button onClick={() => setOpen(true)} className="absolute -top-12 right-3 z-10">
                 <SparklesIcon />
-                AI assistant
+                AI assistant{items.length > 0 && ` (${items.length})`}
             </Button>
         );
     }
@@ -439,6 +439,7 @@ export const AiPanel = () => {
                         {busy || agentSpeaking ? (
                             <Button type="button" variant="destructive" size="sm" onClick={stop}>
                                 <SquareIcon />
+                                Stop
                             </Button>
                         ) : (
                             <Button type="submit" size="icon" aria-label="Send" disabled={!input.trim()}>

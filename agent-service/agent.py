@@ -71,7 +71,7 @@ async def join(req: JoinRequest):
 
 class AskRequest(BaseModel):
     call_id: str
-    kind: str  # "ask", "stop", "attach" or "detach"
+    kind: str  # "ask", "stop", "attach", "detach", "continue" or "replay"
     text: str = ""
     speak: bool = True
     file: dict | None = None  # {name, type, data (base64)}

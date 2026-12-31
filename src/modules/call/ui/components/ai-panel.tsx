@@ -43,7 +43,7 @@ const QUICK_ACTIONS = [
 ];
 
 const MAX_FILES = 3;
-const MAX_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_FILE_BYTES = 3 * 1024 * 1024;
 const ACCEPT = "image/png,image/jpeg,image/webp,application/pdf,text/*,.md,.csv,.json,.ts,.tsx,.js,.py,.sql,.log";
 // Scrolls without showing a scrollbar
 const NO_SCROLLBAR = "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden";
@@ -101,6 +101,11 @@ export const AiPanel = () => {
                 );
                 if (data.action === "document") setOpen(true);
                 setCopied("");
+            }
+
+            if (data.action === "cancel") {
+                setItems((current) => current.filter((item) => item.id !== data.id));
+                return;
             }
 
             setItems((current) => {
@@ -195,7 +200,7 @@ export const AiPanel = () => {
 
         for (const file of chosen) {
             if (count >= MAX_FILES || file.size > MAX_FILE_BYTES) {
-                setError(`Attach up to ${MAX_FILES} files of 4 MB or less each`);
+                setError(`Attach up to ${MAX_FILES} files of 3 MB or less each`);
                 break;
             }
 

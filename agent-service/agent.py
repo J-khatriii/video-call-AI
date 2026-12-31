@@ -6,10 +6,13 @@ Needs in .env (same folder): STREAM_API_KEY, STREAM_API_SECRET, GOOGLE_API_KEY
 """
 import asyncio
 import logging
+import os
+import secrets
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from vision_agents.core import Agent, User
 from vision_agents.plugins import gemini, getstream
@@ -29,6 +32,18 @@ log = logging.getLogger("meet-agent")
 app = FastAPI()
 active: dict[str, asyncio.Task] = {}  # one agent per call
 panels: dict = {}  # call id -> handler for requests typed in the side panel
+
+
+@app.middleware("http")
+async def require_secret(request: Request, call_next):
+    """Only our app may use this service once it is reachable from the internet."""
+    secret = os.getenv("AGENT_SECRET", "")
+    sent = request.headers.get("x-agent-secret", "")
+    # A tunnel adds x-forwarded-for, so without a secret only this computer gets in
+    public = "x-forwarded-for" in request.headers
+    if (secret and not secrets.compare_digest(sent.encode(), secret.encode())) or (public and not secret):
+        return JSONResponse({"detail": "Not allowed"}, status_code=401)
+    return await call_next(request)
 
 
 class JoinRequest(BaseModel):

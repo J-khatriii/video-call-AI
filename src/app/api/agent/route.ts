@@ -6,6 +6,9 @@ import { db } from "@/db";
 import { meetings } from "@/db/schema";
 import { auth } from "@/lib/auth";
 
+// Lessons can take a while to prepare
+export const maxDuration = 120;
+
 // Passes a request typed in the call's side panel on to the agent service
 export async function POST(req: NextRequest) {
     const session = await auth.api.getSession({ headers: await headers() });
@@ -22,8 +25,8 @@ export async function POST(req: NextRequest) {
         text.length > 2000 ||
         !["ask", "stop", "attach", "detach", "continue", "replay"].includes(kind) ||
         (kind === "ask" && !text.trim()) ||
-        // about 4 MB of file once base64 encoded
-        (kind === "attach" && !(typeof file?.data === "string" && file.data.length <= 5_600_000))
+        // Vercel rejects requests over 4.5 MB, so about 3 MB of file
+        (kind === "attach" && !(typeof file?.data === "string" && file.data.length <= 4_200_000))
     ) {
         return NextResponse.json({ error: "Invalid request" }, { status: 400 });
     }
@@ -39,9 +42,9 @@ export async function POST(req: NextRequest) {
     }
 
     try {
-        const res = await fetch("http://127.0.0.1:8000/ask", {
+        const res = await fetch(`${process.env.AGENT_URL ?? "http://127.0.0.1:8000"}/ask`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", "x-agent-secret": process.env.AGENT_SECRET ?? "" },
             body: JSON.stringify({ call_id: meetingId, kind, text, speak: Boolean(speak), file }),
         });
 

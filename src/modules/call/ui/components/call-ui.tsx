@@ -1,5 +1,6 @@
 import { StreamTheme, useCall } from "@stream-io/video-react-sdk";
 import { useState } from "react";
+import { toast } from "sonner";
 import { CallLobby } from "./call-lobby";
 import { CallActive } from "./call-active";
 import { CallEnded } from "./call-ended";
@@ -14,8 +15,16 @@ export const CallUI = ({meetingName}: Props) => {
 
     const handleJoin = async () => {
         if(!call) return;
-        await call.join();
-        setShow("call");
+        try {
+            await call.join();
+            setShow("call");
+        } catch (error) {
+            toast.error(
+                error instanceof Error
+                    ? error.message
+                    : "Unable to join the call",
+            );
+        }
     }
 
     const handleLeave = () => {

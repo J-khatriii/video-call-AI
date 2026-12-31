@@ -13,6 +13,35 @@ import { streamVideo } from "@/lib/stream-video";
 import { generatedAvatarUrl } from "@/lib/avatar";
 import { streamChat } from "@/lib/stream-chat";
 
+const createStreamCall = async (
+    meetingId: string,
+    meetingName: string,
+    createdById: string,
+) => {
+    const call = streamVideo.video.call("default", meetingId);
+
+    await call.create({
+        data: {
+            created_by_id: createdById,
+            custom: {
+                meetingId,
+                meetingName,
+            },
+            settings_override: {
+                transcription: {
+                    language: "en",
+                    mode: "auto-on",
+                    closed_caption_mode: "auto-on",
+                },
+                recording: {
+                    mode: "auto-on",
+                    quality: "1080p",
+                },
+            },
+        },
+    });
+};
+
 export const meetingsRouter = createTRPCRouter({
     generateChatToken: protectedProcedure.mutation(async ({ ctx }) => {
         const token = streamChat.createToken(ctx.auth.user.id);
@@ -126,7 +155,7 @@ export const meetingsRouter = createTRPCRouter({
         const token = streamVideo.generateUserToken({
             user_id: ctx.auth.user.id,
             exp: expirationTime,
-            validity_in_seconds: issuedAt,
+            iat: issuedAt,
         })
 
         return token;
@@ -187,27 +216,11 @@ export const meetingsRouter = createTRPCRouter({
                 })
                 .returning();
 
-            const call = streamVideo.video.call("default", createdMeeting.id);
-            await call.create({
-                data: {
-                    created_by_id: ctx.auth.user.id,
-                    custom: {
-                        meetingId: createdMeeting.id,
-                        meetingName: createdMeeting.name,
-                    },
-                    settings_override: {
-                        transcription: {
-                            language: "en",
-                            mode: "auto-on",
-                            closed_caption_mode: "auto-on",
-                        },
-                        recording: {
-                            mode: "auto-on",
-                            quality: "1080p",
-                        },
-                    },
-                },
-            })
+            await createStreamCall(
+                createdMeeting.id,
+                createdMeeting.name,
+                ctx.auth.user.id,
+            );
 
             const [exitingAgent] = await db
                 .select()

@@ -1,4 +1,5 @@
 import OpenAI from "openai";
+import { gunzipSync } from "zlib";
 import { and, eq } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { ChatCompletionMessageParam } from "openai/resources/index.mjs";
@@ -18,9 +19,12 @@ import { streamVideo } from "@/lib/stream-video";
 import { inngest } from "@/inngest/client";
 import { generatedAvatarUrl } from "@/lib/avatar";
 import { streamChat } from "@/lib/stream-chat";
-import { channel } from "diagnostics_channel";
 
-const openaiClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY! });
+// Gemini through its OpenAI-compatible endpoint (used for the post-meeting chat)
+const openaiClient = new OpenAI({
+    apiKey: process.env.GEMINI_API_KEY!,
+    baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/",
+});
 
 function verifySignatureWithSDK(body: string, signature: string): boolean {
     return streamVideo.verifyWebhook(body, signature);
@@ -37,7 +41,10 @@ export async function POST(req: NextRequest) {
         );
     }
 
-    const body = await req.text();
+    // Stream gzips larger webhook bodies, and signs the uncompressed text
+    const raw = Buffer.from(await req.arrayBuffer());
+    const isGzip = raw[0] === 0x1f && raw[1] === 0x8b;
+    const body = (isGzip ? gunzipSync(raw) : raw).toString("utf-8");
 
     if(!verifySignatureWithSDK(body, signature)) {
         return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
@@ -54,7 +61,7 @@ export async function POST(req: NextRequest) {
 
     if(eventType === "call.session_started"){
         const event = payload as CallSessionStartedEvent;
-        const meetingId = event.call.custom?.meetingId;
+        const meetingId: string = event.call.custom?.meetingId || event.call_cid.split(":")[1];
 
         if(!meetingId) {
             return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
@@ -90,17 +97,28 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ error: "Agent not found" }, { status: 404 });
         }
 
-        const call = streamVideo.video.call("default", meetingId);
+        // Ask the Python service to put the Gemini agent into the call
+        try {
+            const res = await fetch("http://127.0.0.1:8000/join", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    call_id: meetingId,
+                    agent_id: existingAgent.id,
+                    agent_name: existingAgent.name,
+                    instructions: [
+                        existingAgent.instructions,
+                        "You are a live voice assistant in a meeting. Answer questions out loud, concisely and naturally. Do not invent facts.",
+                    ].join("\n\n"),
+                }),
+            });
 
-        const realTimeClient = await streamVideo.video.connectOpenAi({
-            call,
-            openAiApiKey: process.env.OPENAI_API_KEY!,
-            agentUserId: existingAgent.id,
-        })
-
-        realTimeClient.updateSession({
-            instructions: existingAgent.instructions,
-        })  
+            if (!res.ok) {
+                console.error("Agent service error:", res.status, await res.text());
+            }
+        } catch (error) {
+            console.error("Could not reach the agent service:", error);
+        }
     } else if (eventType === "call.session_participant_left") {
         const event = payload as CallSessionParticipantLeftEvent;
         const meetingId = event.call_cid.split(":")[1];
@@ -109,8 +127,19 @@ export async function POST(req: NextRequest) {
             return NextResponse.json({ error: "Missing meetingId" }, { status: 400 });
         }
 
-        const call = streamVideo.video.call("default", meetingId);
-        await call.end();
+        // End the call only when the meeting owner leaves, not when the agent does
+        const [meeting] = await db
+            .select()
+            .from(meetings)
+            .where(eq(meetings.id, meetingId));
+
+        if (meeting && event.participant?.user?.id === meeting.userId) {
+            try {
+                await streamVideo.video.call("default", meetingId).end();
+            } catch (error) {
+                console.error("Call was already ended:", error);
+            }
+        }
     } else if (eventType == "call.session_ended") {
         const event = payload as CallEndedEvent;
         const meetingId = event.call.custom?.meetingId;
@@ -176,7 +205,7 @@ export async function POST(req: NextRequest) {
             .where(and(eq(meetings.id, channelId), eq(meetings.status, "completed")));
 
         if(!existingMeeting){
-            return NextResponse.json({ error: "Meeting not found" }, { status: 404 });
+            return NextResponse.json({ status: "ignored" });
         }
 
         const [existingAgent] = await db
@@ -226,7 +255,7 @@ export async function POST(req: NextRequest) {
                     ...previousMessages,
                     { role: "user", content: text },
                 ],
-                model: "gpt-4o",
+                model: "gemini-3.1-flash-lite",
             });
 
             const GPTResponseText = GPTResponse.choices[0].message.content;

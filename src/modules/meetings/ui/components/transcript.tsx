@@ -60,7 +60,6 @@ export const Transcript = ({meetingId}: Props) => {
                                     autoEscape={true}
                                     textToHighlight={item.text}
                                 />
-                                //12:16
                             </div>
                         )
                     })}

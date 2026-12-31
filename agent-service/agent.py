@@ -7,6 +7,7 @@ Needs in .env (same folder): STREAM_API_KEY, STREAM_API_SECRET, GOOGLE_API_KEY
 import asyncio
 import logging
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -16,14 +17,13 @@ from vision_agents.plugins import gemini, getstream
 from screen_tools import SCREEN_RULES, add_screen_tools
 
 load_dotenv()
-# Temporary: save detailed Stream logs with timestamps to agent-debug.log
+# Save logs with timestamps to agent-debug.log
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     handlers=[logging.FileHandler("agent-debug.log", encoding="utf-8"), logging.StreamHandler()],
     force=True,
 )
-logging.getLogger("getstream").setLevel(logging.DEBUG)
 log = logging.getLogger("meet-agent")
 
 app = FastAPI()
@@ -77,6 +77,20 @@ class AskRequest(BaseModel):
     file: dict | None = None  # {name, type, data (base64)}
 
 
+def explain(error: Exception) -> str:
+    """Say what actually went wrong with an AI request."""
+    code = getattr(error, "code", None)  # set on errors returned by Gemini
+    if code == 429:
+        return "Gemini's free limit is reached. Wait a minute; if it keeps failing, the daily limit is used up."
+    if code in (500, 503):
+        return "Gemini is busy right now. Try again in a moment."
+    if isinstance(error, TimeoutError):
+        return "Gemini took too long to answer. Try again."
+    if isinstance(error, (httpx.TransportError, ConnectionError, OSError)):
+        return "Could not reach Gemini. Check your internet connection."
+    return f"AI request failed: {type(error).__name__}: {str(error)[:200]}"
+
+
 @app.post("/ask")
 async def ask_agent(req: AskRequest):
     ask = panels.get(req.call_id)
@@ -87,7 +101,7 @@ async def ask_agent(req: AskRequest):
     except ValueError as error:
         log.warning("Panel request refused: %s", error)
         raise HTTPException(400, str(error))
-    except Exception:
+    except Exception as error:
         log.exception("Panel request failed")
-        raise HTTPException(502, "The AI request failed. The free limit may be used up; try again shortly.")
+        raise HTTPException(502, explain(error))
     return {"ok": True, **result}

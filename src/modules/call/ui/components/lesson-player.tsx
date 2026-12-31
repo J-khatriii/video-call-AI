@@ -261,13 +261,6 @@ export const LessonPlayer = ({ lesson, onClose }: Props) => {
                 </div>
             )}
 
-            {scene && (scene.tip || scene.mistake) && (
-                <div className="mx-4 mb-2 flex flex-col gap-2 md:flex-row">
-                    {scene.tip && <p className="flex-1 rounded-md border-l-4 border-emerald-400 bg-white/5 px-3 py-1.5 text-xs"><b className="text-emerald-300">Tip </b>{scene.tip}</p>}
-                    {scene.mistake && <p className="flex-1 rounded-md border-l-4 border-amber-400 bg-white/5 px-3 py-1.5 text-xs"><b className="text-amber-300">Avoid </b>{scene.mistake}</p>}
-                </div>
-            )}
-
             {scene && (
                 <p className="mx-4 max-h-20 shrink-0 overflow-y-auto rounded-md bg-black/30 px-3 py-2 text-center text-sm">
                     {lesson.status === "done" && picked === null ? lesson.takeaway : scene.caption}

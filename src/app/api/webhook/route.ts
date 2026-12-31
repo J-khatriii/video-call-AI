@@ -99,9 +99,9 @@ export async function POST(req: NextRequest) {
 
         // Ask the Python service to put the Gemini agent into the call
         try {
-            const res = await fetch("http://127.0.0.1:8000/join", {
+            const res = await fetch(`${process.env.AGENT_URL ?? "http://127.0.0.1:8000"}/join`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json" },
+                headers: { "Content-Type": "application/json", "x-agent-secret": process.env.AGENT_SECRET ?? "" },
                 body: JSON.stringify({
                     call_id: meetingId,
                     agent_id: existingAgent.id,
